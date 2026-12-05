@@ -1,0 +1,20 @@
+services:
+  hotel-offer-rank:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18212:8000"
+    environment:
+      PYTHONPATH: /app/src
+      HOTEL_RANK_DB: /app/data/stay_ledger.sqlite3
+    volumes:
+      - stay_ledger_data:/app/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  stay_ledger_data:

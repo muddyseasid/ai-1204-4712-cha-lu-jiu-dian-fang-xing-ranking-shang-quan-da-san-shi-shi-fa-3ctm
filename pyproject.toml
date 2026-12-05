@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hotel-offer-rank"
+version = "1.0.0"
+description = "Corporate travel hotel offer precision ranking, calibration, district diversification, and real-time room state reconciliation engine."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
