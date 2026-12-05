@@ -39,6 +39,9 @@ PYTHONPATH=src python3 -m hotel_offer_rank.cli demo
 # 脏数据与退化场景演示（未来预订日志、同价零方差、OOD 异常房型、冲突差旅规则）
 PYTHONPATH=src python3 -m hotel_offer_rank.cli degraded
 
+# 本次三项修复的排序入口验收场景（乱序晚到房态单调 + 房型级IPS + 新签零单冷启）
+PYTHONPATH=src python3 -m hotel_offer_rank.cli rank --input sample_data/late_arrival_coldstart.json
+
 # 启动 HTTP 服务（默认 0.0.0.0:8000）
 PYTHONPATH=src python3 -m hotel_offer_rank.server --host 0.0.0.0 --port 8000
 ```

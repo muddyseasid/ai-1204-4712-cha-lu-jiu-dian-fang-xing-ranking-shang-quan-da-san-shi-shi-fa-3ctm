@@ -5,10 +5,18 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from hotel_offer_rank.core.rate_monotonic import (
+    LateRateDecision,
+    PriceBackfillRecord,
+    extract_new_agreement_marker,
+    extract_price_backfill,
+    parse_event_timestamp_or_min,
+)
 
 
 @dataclass(frozen=True)
@@ -32,6 +40,8 @@ class PolicyRuleRow:
     priority: int
     cap_override: float | None
     reason: str
+    newly_signed: bool = False
+    signed_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -53,6 +63,22 @@ class RateSnapshotRow:
     distance_km: float = 1.5
     commission_rate: float = 0.12
     base_relevance: float = 0.75
+    agreement_status: str = ""
+    agreement_signed_at: str | None = None
+    backfill_flag: bool = False
+    backfill_price: float | None = None
+
+
+@dataclass(frozen=True)
+class RateIngestionReport:
+    """Outcome of one rate snapshot ingestion batch with monotonic arbitration."""
+
+    rate_revision: int
+    received: int
+    state_applied: tuple[LateRateDecision, ...]
+    late_state_suppressed: tuple[LateRateDecision, ...]
+    price_backfills: tuple[PriceBackfillRecord, ...]
+    resolved_offer_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -130,6 +156,8 @@ class StayLedger:
             priority INTEGER NOT NULL,
             cap_override REAL,
             reason TEXT NOT NULL,
+            newly_signed INTEGER NOT NULL DEFAULT 0,
+            signed_at TEXT,
             PRIMARY KEY (version_id, rule_id),
             FOREIGN KEY (version_id) REFERENCES policy_versions(version_id) ON DELETE CASCADE
         );
@@ -152,11 +180,29 @@ class StayLedger:
             revision INTEGER NOT NULL,
             distance_km REAL NOT NULL DEFAULT 1.5,
             commission_rate REAL NOT NULL DEFAULT 0.12,
-            base_relevance REAL NOT NULL DEFAULT 0.75
+            base_relevance REAL NOT NULL DEFAULT 0.75,
+            agreement_status TEXT NOT NULL DEFAULT '',
+            agreement_signed_at TEXT,
+            backfill_flag INTEGER NOT NULL DEFAULT 0,
+            backfill_price REAL
         );
 
         CREATE INDEX IF NOT EXISTS idx_rate_inventory_offer_rev
             ON rate_inventory(offer_id, revision DESC, snapshot_id DESC);
+
+        CREATE TABLE IF NOT EXISTS rate_price_backfills (
+            backfill_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            offer_id TEXT NOT NULL,
+            snapshot_id INTEGER,
+            revision INTEGER NOT NULL,
+            source_observed_at TEXT NOT NULL,
+            backfilled_rate REAL NOT NULL,
+            marker TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_rate_price_backfill_offer
+            ON rate_price_backfills(offer_id, backfill_id DESC);
 
         CREATE TABLE IF NOT EXISTS booking_history (
             booking_id TEXT PRIMARY KEY,
@@ -194,7 +240,40 @@ class StayLedger:
         """
         with self._lock:
             self._conn.executescript(ddl)
+            self._migrate_schema_columns()
             self._conn.commit()
+
+    def _migrate_schema_columns(self) -> None:
+        """Add monotonic/backfill/cold-signal columns to databases from older snapshots."""
+        rate_columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(rate_inventory);").fetchall()
+        }
+        rate_additions = {
+            "agreement_status": "TEXT NOT NULL DEFAULT ''",
+            "agreement_signed_at": "TEXT",
+            "backfill_flag": "INTEGER NOT NULL DEFAULT 0",
+            "backfill_price": "REAL",
+        }
+        for column, declaration in rate_additions.items():
+            if column not in rate_columns:
+                self._conn.execute(
+                    f"ALTER TABLE rate_inventory ADD COLUMN {column} {declaration};"
+                )
+
+        rule_columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(policy_rules);").fetchall()
+        }
+        rule_additions = {
+            "newly_signed": "INTEGER NOT NULL DEFAULT 0",
+            "signed_at": "TEXT",
+        }
+        for column, declaration in rule_additions.items():
+            if column not in rule_columns:
+                self._conn.execute(
+                    f"ALTER TABLE policy_rules ADD COLUMN {column} {declaration};"
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -236,22 +315,34 @@ class StayLedger:
             )
             self._conn.execute("DELETE FROM policy_rules WHERE version_id = ?;", (version_id,))
             for rule in rules:
+                rule_type = str(rule["rule_type"])
+                newly_signed = bool(
+                    rule.get("newly_signed")
+                    or rule.get("new_agreement")
+                    or rule.get("is_new_agreement")
+                    or rule.get("new_contract")
+                    or rule_type.lower() in {"new_agreement", "new_contract", "agreement_onboarding", "new_partner"}
+                )
+                signed_at = rule.get("signed_at") or rule.get("agreement_signed_at") or rule.get("contract_signed_at")
                 self._conn.execute(
                     """
                     INSERT INTO policy_rules
-                        (rule_id, version_id, rule_type, scope_type, scope_value, action, priority, cap_override, reason)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (rule_id, version_id, rule_type, scope_type, scope_value, action, priority,
+                         cap_override, reason, newly_signed, signed_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         str(rule["rule_id"]),
                         version_id,
-                        str(rule["rule_type"]),
+                        rule_type,
                         str(rule["scope_type"]),
                         str(rule["scope_value"]),
                         str(rule["action"]),
                         int(rule["priority"]),
                         None if rule.get("cap_override") is None else float(rule["cap_override"]),
                         str(rule.get("reason", "")),
+                        1 if newly_signed else 0,
+                        str(signed_at) if signed_at is not None else None,
                     ),
                 )
             self._conn.commit()
@@ -294,6 +385,8 @@ class StayLedger:
                     priority=int(r["priority"]),
                     cap_override=None if r["cap_override"] is None else float(r["cap_override"]),
                     reason=str(r["reason"]),
+                    newly_signed=bool(int(r["newly_signed"])) if "newly_signed" in r.keys() else False,
+                    signed_at=None if "signed_at" not in r.keys() or r["signed_at"] is None else str(r["signed_at"]),
                 )
                 for r in rule_rows
             ]
@@ -309,21 +402,76 @@ class StayLedger:
         offers: list[dict[str, Any]],
         bump_revision: bool = True,
     ) -> int:
+        """Append rate snapshots and apply event-time monotonic arbitration.
+
+        Backward-compatible return of the batch revision; richer arbitration
+        outcome is available via :meth:`ingest_rate_snapshots`.
+        """
+        return self.ingest_rate_snapshots(offers, bump_revision=bump_revision).rate_revision
+
+    def ingest_rate_snapshots(
+        self,
+        offers: list[dict[str, Any]],
+        bump_revision: bool = True,
+        request_ts: str | None = None,
+    ) -> RateIngestionReport:
+        """Persist every raw packet (append-only audit) and arbitrate state order.
+
+        Room-state monotonicity is judged by observed event time: a packet older
+        than the offer's current effective event time is recorded but flagged
+        ``late_state_suppressed`` so it can never roll the effective state back
+        (a late old packet cannot resurrect a newer sold-out state). Packets
+        carrying a backfilled price are additionally captured in
+        ``rate_price_backfills`` so the supplementary price is not lost.
+        """
+        state_applied: list[LateRateDecision] = []
+        late_suppressed: list[LateRateDecision] = []
+        backfills: list[PriceBackfillRecord] = []
+
         with self._lock:
             current = self.get_current_rate_revision()
             next_rev = current + 1 if bump_revision or current == 0 else current
+
+            # Current effective event time per offer across ALL persisted rows
+            # (the effective state is the event-latest row, not the last write).
+            effective_event: dict[str, datetime] = {}
+            for row in self._conn.execute(
+                "SELECT offer_id, observed_at FROM rate_inventory;"
+            ).fetchall():
+                oid = str(row["offer_id"])
+                event_dt = parse_event_timestamp_or_min(row["observed_at"])
+                if oid not in effective_event or event_dt > effective_event[oid]:
+                    effective_event[oid] = event_dt
+
             for item in offers:
-                self._conn.execute(
+                offer_id = str(item["offer_id"])
+                hotel_id = str(item["hotel_id"])
+                observed_at = str(item["observed_at"])
+                event_dt = parse_event_timestamp_or_min(observed_at)
+
+                backfill_rate, backfill_marker = extract_price_backfill(item)
+                is_new_agreement, signed_at, agreement_marker = extract_new_agreement_marker(
+                    item, request_ts=request_ts
+                )
+                agreement_status = str(
+                    item.get("agreement_status")
+                    or item.get("contract_status")
+                    or item.get("partner_status")
+                    or ("new" if is_new_agreement else "")
+                )
+
+                cursor = self._conn.execute(
                     """
                     INSERT INTO rate_inventory (
                         offer_id, hotel_id, hotel_name, chain_group, district, room_type, tier,
                         nightly_rate, available_rooms, valid_from, valid_until, observed_at,
-                        quote_ttl_sec, revision, distance_km, commission_rate, base_relevance
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        quote_ttl_sec, revision, distance_km, commission_rate, base_relevance,
+                        agreement_status, agreement_signed_at, backfill_flag, backfill_price
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        str(item["offer_id"]),
-                        str(item["hotel_id"]),
+                        offer_id,
+                        hotel_id,
                         str(item["hotel_name"]),
                         str(item["chain_group"]),
                         str(item["district"]),
@@ -333,56 +481,233 @@ class StayLedger:
                         int(item["available_rooms"]),
                         str(item["valid_from"]),
                         str(item["valid_until"]),
-                        str(item["observed_at"]),
+                        observed_at,
                         int(item.get("quote_ttl_sec", 900)),
                         next_rev,
                         float(item.get("distance_km", 1.5)),
                         float(item.get("commission_rate", 0.12)),
                         float(item.get("base_relevance", 0.75)),
+                        agreement_status,
+                        signed_at,
+                        1 if backfill_marker else 0,
+                        backfill_rate,
                     ),
                 )
-            self._conn.commit()
-            return next_rev
+                snapshot_id = int(cursor.lastrowid or 0)
 
-    def list_latest_rate_snapshots(self) -> tuple[int, list[RateSnapshotRow]]:
+                previous_event = effective_event.get(offer_id)
+                is_late = previous_event is not None and event_dt < previous_event
+                effective_observed = observed_at
+                if is_late:
+                    # Report the current effective event timestamp as stored on
+                    # the event-latest row (resolved below at read time).
+                    eff_row = self._conn.execute(
+                        """
+                        SELECT observed_at FROM rate_inventory
+                        WHERE offer_id = ?
+                        ORDER BY observed_at DESC, snapshot_id DESC LIMIT 1;
+                        """,
+                        (offer_id,),
+                    ).fetchone()
+                    if eff_row is not None:
+                        effective_observed = str(eff_row["observed_at"])
+                    decision = LateRateDecision(
+                        offer_id=offer_id,
+                        hotel_id=hotel_id,
+                        late_observed_at=observed_at,
+                        effective_observed_at=effective_observed,
+                        action="late_state_suppressed",
+                        backfill_rate=backfill_rate,
+                        marker=backfill_marker or agreement_marker,
+                    )
+                    late_suppressed.append(decision)
+                else:
+                    effective_event[offer_id] = event_dt
+                    state_applied.append(
+                        LateRateDecision(
+                            offer_id=offer_id,
+                            hotel_id=hotel_id,
+                            late_observed_at=observed_at,
+                            effective_observed_at=observed_at,
+                            action="state_applied",
+                            backfill_rate=backfill_rate,
+                            marker=backfill_marker or agreement_marker,
+                        )
+                    )
+
+                if backfill_marker:
+                    bf_record = PriceBackfillRecord(
+                        offer_id=offer_id,
+                        source_observed_at=observed_at,
+                        backfilled_rate=float(backfill_rate if backfill_rate is not None else item["nightly_rate"]),
+                        marker=backfill_marker,
+                        snapshot_id=snapshot_id,
+                    )
+                    backfills.append(bf_record)
+                    self._conn.execute(
+                        """
+                        INSERT INTO rate_price_backfills (
+                            offer_id, snapshot_id, revision, source_observed_at,
+                            backfilled_rate, marker, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            offer_id,
+                            snapshot_id,
+                            next_rev,
+                            observed_at,
+                            bf_record.backfilled_rate,
+                            backfill_marker,
+                            _utc_now_iso(),
+                        ),
+                    )
+            self._conn.commit()
+
+        _rev, resolved, _read_events, read_backfills = self.resolve_monotonic_rate_state()
+        return RateIngestionReport(
+            rate_revision=next_rev,
+            received=len(offers),
+            state_applied=tuple(state_applied),
+            late_state_suppressed=tuple(late_suppressed),
+            price_backfills=tuple(backfills) if backfills else read_backfills,
+            resolved_offer_count=len(resolved),
+        )
+
+    def resolve_monotonic_rate_state(
+        self,
+    ) -> tuple[int, list[RateSnapshotRow], list[LateRateDecision], tuple[PriceBackfillRecord, ...]]:
+        """Resolve one effective snapshot per offer by event time (TRAP: late order).
+
+        Selection key is ``(observed_at event time, snapshot_id)`` descending:
+        the newest observed event wins state, with write id as deterministic
+        tie-break for equal event timestamps. Price supplements from late
+        packets are overlaid onto the effective row's rate without touching
+        availability state.
+        """
         with self._lock:
             rev = self.get_current_rate_revision()
             rows = self._conn.execute(
+                "SELECT * FROM rate_inventory ORDER BY snapshot_id ASC;"
+            ).fetchall()
+
+            groups: dict[str, list[sqlite3.Row]] = {}
+            for row in rows:
+                groups.setdefault(str(row["offer_id"]), []).append(row)
+
+            backfill_rows = self._conn.execute(
                 """
-                SELECT r.*
-                FROM rate_inventory r
-                INNER JOIN (
-                    SELECT offer_id, MAX(snapshot_id) AS max_id
-                    FROM rate_inventory
-                    GROUP BY offer_id
-                ) latest
-                ON r.offer_id = latest.offer_id AND r.snapshot_id = latest.max_id
-                ORDER BY r.offer_id ASC;
+                SELECT * FROM rate_price_backfills
+                ORDER BY backfill_id ASC;
                 """
             ).fetchall()
-            snapshots = [
-                RateSnapshotRow(
-                    offer_id=str(r["offer_id"]),
-                    hotel_id=str(r["hotel_id"]),
-                    hotel_name=str(r["hotel_name"]),
-                    chain_group=str(r["chain_group"]),
-                    district=str(r["district"]),
-                    room_type=str(r["room_type"]),
-                    tier=str(r["tier"]),
-                    nightly_rate=float(r["nightly_rate"]),
-                    available_rooms=int(r["available_rooms"]),
-                    valid_from=str(r["valid_from"]),
-                    valid_until=str(r["valid_until"]),
-                    observed_at=str(r["observed_at"]),
-                    quote_ttl_sec=int(r["quote_ttl_sec"]),
-                    revision=int(r["revision"]),
-                    distance_km=float(r["distance_km"]),
-                    commission_rate=float(r["commission_rate"]),
-                    base_relevance=float(r["base_relevance"]),
+            latest_backfill: dict[str, sqlite3.Row] = {}
+            all_backfills: list[PriceBackfillRecord] = []
+            for bf in backfill_rows:
+                offer_id = str(bf["offer_id"])
+                latest_backfill[offer_id] = bf
+                all_backfills.append(
+                    PriceBackfillRecord(
+                        offer_id=offer_id,
+                        source_observed_at=str(bf["source_observed_at"]),
+                        backfilled_rate=float(bf["backfilled_rate"]),
+                        marker=str(bf["marker"]),
+                        snapshot_id=None if bf["snapshot_id"] is None else int(bf["snapshot_id"]),
+                    )
                 )
-                for r in rows
-            ]
-            return rev, snapshots
+
+            snapshots: list[RateSnapshotRow] = []
+            events: list[LateRateDecision] = []
+            for offer_id in sorted(groups):
+                group = groups[offer_id]
+                chosen = max(
+                    group,
+                    key=lambda r: (parse_event_timestamp_or_min(r["observed_at"]), int(r["snapshot_id"])),
+                )
+                snapshot = self._row_to_rate_snapshot(chosen)
+
+                bf = latest_backfill.get(offer_id)
+                if bf is not None:
+                    overlay_rate = float(bf["backfilled_rate"])
+                    if abs(overlay_rate - snapshot.nightly_rate) > 1e-9:
+                        snapshot = replace(snapshot, nightly_rate=round(overlay_rate, 6))
+                        events.append(
+                            LateRateDecision(
+                                offer_id=offer_id,
+                                hotel_id=snapshot.hotel_id,
+                                late_observed_at=str(bf["source_observed_at"]),
+                                effective_observed_at=snapshot.observed_at,
+                                action="price_backfill_merged",
+                                backfill_rate=overlay_rate,
+                                marker=str(bf["marker"]),
+                            )
+                        )
+
+                chosen_event = parse_event_timestamp_or_min(chosen["observed_at"])
+                for row in group:
+                    if int(row["snapshot_id"]) == int(chosen["snapshot_id"]):
+                        continue
+                    row_event = parse_event_timestamp_or_min(row["observed_at"])
+                    if row_event < chosen_event:
+                        events.append(
+                            LateRateDecision(
+                                offer_id=offer_id,
+                                hotel_id=str(row["hotel_id"]),
+                                late_observed_at=str(row["observed_at"]),
+                                effective_observed_at=str(chosen["observed_at"]),
+                                action="late_state_suppressed",
+                                backfill_rate=(
+                                    None
+                                    if row["backfill_price"] is None
+                                    else float(row["backfill_price"])
+                                ),
+                                marker=(
+                                    ""
+                                    if not row["backfill_flag"]
+                                    else str(row["backfill_price"] or "price_backfill")
+                                ),
+                            )
+                        )
+                snapshots.append(snapshot)
+
+            return rev, snapshots, events, tuple(all_backfills)
+
+    def list_latest_rate_snapshots(self) -> tuple[int, list[RateSnapshotRow]]:
+        """Return event-time-monotonic effective snapshots (one row per offer)."""
+        rev, snapshots, _events, _backfills = self.resolve_monotonic_rate_state()
+        return rev, snapshots
+
+    @staticmethod
+    def _row_to_rate_snapshot(r: sqlite3.Row) -> RateSnapshotRow:
+        keys = set(r.keys())
+        return RateSnapshotRow(
+            offer_id=str(r["offer_id"]),
+            hotel_id=str(r["hotel_id"]),
+            hotel_name=str(r["hotel_name"]),
+            chain_group=str(r["chain_group"]),
+            district=str(r["district"]),
+            room_type=str(r["room_type"]),
+            tier=str(r["tier"]),
+            nightly_rate=float(r["nightly_rate"]),
+            available_rooms=int(r["available_rooms"]),
+            valid_from=str(r["valid_from"]),
+            valid_until=str(r["valid_until"]),
+            observed_at=str(r["observed_at"]),
+            quote_ttl_sec=int(r["quote_ttl_sec"]),
+            revision=int(r["revision"]),
+            distance_km=float(r["distance_km"]),
+            commission_rate=float(r["commission_rate"]),
+            base_relevance=float(r["base_relevance"]),
+            agreement_status=str(r["agreement_status"] if "agreement_status" in keys else ""),
+            agreement_signed_at=(
+                None if "agreement_signed_at" not in keys or r["agreement_signed_at"] is None
+                else str(r["agreement_signed_at"])
+            ),
+            backfill_flag=bool(int(r["backfill_flag"])) if "backfill_flag" in keys else False,
+            backfill_price=(
+                None if "backfill_price" not in keys or r["backfill_price"] is None
+                else float(r["backfill_price"])
+            ),
+        )
 
     def record_bookings(self, bookings: list[dict[str, Any]]) -> int:
         inserted = 0

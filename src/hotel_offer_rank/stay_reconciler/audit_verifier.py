@@ -173,6 +173,52 @@ def verify_and_build_receipt(
             )
         )
 
+    late_suppressed = [
+        e for e in freshness_batch.monotonic_events if e.action == "late_state_suppressed"
+    ]
+    if late_suppressed:
+        suppressed_ids = sorted({e.offer_id for e in late_suppressed})
+        findings.append(
+            ReconciliationFinding(
+                code="LATE_RATE_STATE_MONOTONIC",
+                severity="INFO",
+                message=(
+                    f"按观测事件时间守单调性，抑制 {len(late_suppressed)} 条乱序晚到旧包的房态回退 "
+                    f"（offer: {', '.join(suppressed_ids)}），最新满房/可售状态不被写入序覆盖"
+                ),
+            )
+        )
+
+    if freshness_batch.price_backfills:
+        backfill_ids = sorted({b.offer_id for b in freshness_batch.price_backfills})
+        findings.append(
+            ReconciliationFinding(
+                code="PRICE_BACKFILL_CAPTURED",
+                severity="INFO",
+                message=(
+                    f"捕获 {len(freshness_batch.price_backfills)} 条迟到补录价格 "
+                    f"（offer: {', '.join(backfill_ids)}），价格补充已合并而旧房态未回退"
+                ),
+            )
+        )
+
+    cold_explored = [
+        item.scored.candidate.offer.offer_id
+        for item in calibration_batch.eligible_offers
+        if item.scored.cold_start_exploration
+    ]
+    if cold_explored:
+        findings.append(
+            ReconciliationFinding(
+                code="COLD_START_EXPLORATION",
+                severity="INFO",
+                message=(
+                    f"新签零单协议酒店触发冷启探索 {len(cold_explored)} 个房型报价: "
+                    f"{', '.join(sorted(cold_explored))}"
+                ),
+            )
+        )
+
     diff = build_state_change_diff(
         previous=previous_receipt,
         current_policy_version=policy_result.policy_version,
@@ -222,5 +268,8 @@ def verify_and_build_receipt(
             "future_bookings_excluded": itinerary.traveler_profile.future_records_excluded,
             "zero_variance_guarded": freshness_batch.rate_distribution.zero_variance_guarded,
             "temperature_used": calibration_batch.temperature_used,
+            "late_state_suppressed": len(late_suppressed),
+            "price_backfills_captured": len(freshness_batch.price_backfills),
+            "cold_start_explored_offer_ids": sorted(cold_explored),
         },
     )

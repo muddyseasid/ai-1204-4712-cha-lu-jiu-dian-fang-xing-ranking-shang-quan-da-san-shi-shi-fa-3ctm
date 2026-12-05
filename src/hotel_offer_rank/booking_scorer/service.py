@@ -11,6 +11,7 @@ from hotel_offer_rank.booking_scorer.contracts import (
 from hotel_offer_rank.booking_scorer.rank_fusion import (
     DEFAULT_RRF_K,
     estimate_ips_debiased_hotel_rates,
+    estimate_ips_debiased_room_type_rates,
     fuse_channels_rrf,
     position_propensity,
     score_single_itinerary,
@@ -35,6 +36,7 @@ class BookingScorerService:
         itinerary: NormalizedItinerary,
         freshness_batch: RateFreshnessBatch,
         channel_scales: dict[str, float] | None = None,
+        cold_start_hotel_ids: Iterable[str] | None = None,
     ) -> BookingScoreBatch:
         return score_single_itinerary(
             itinerary=itinerary,
@@ -42,12 +44,14 @@ class BookingScorerService:
             weights=self._weights,
             rrf_k=self._rrf_k,
             channel_scales=channel_scales,
+            cold_start_hotel_ids=cold_start_hotel_ids,
         )
 
     def score_batch(
         self,
         items: Sequence[tuple[NormalizedItinerary, RateFreshnessBatch]],
         channel_scales: dict[str, float] | None = None,
+        cold_start_hotel_ids: Iterable[str] | None = None,
     ) -> list[BookingScoreBatch]:
         """Score a batch of search queries with strict per-query isolation (TRAP-53)."""
         return [
@@ -55,6 +59,7 @@ class BookingScorerService:
                 itinerary=itinerary,
                 freshness_batch=fresh_batch,
                 channel_scales=channel_scales,
+                cold_start_hotel_ids=cold_start_hotel_ids,
             )
             for itinerary, fresh_batch in items
         ]
@@ -65,6 +70,14 @@ class BookingScorerService:
         prior_rate: float = 0.30,
     ) -> dict[str, float]:
         return estimate_ips_debiased_hotel_rates(pit_bookings, prior_rate=prior_rate)
+
+    @staticmethod
+    def estimate_ips_room_type_rates(
+        pit_bookings: Iterable[BookingRecord],
+        prior_rate: float = 0.30,
+    ) -> dict[str, float]:
+        """Room-type-granular SNIPS rates with hierarchical shrinkage to hotel level."""
+        return estimate_ips_debiased_room_type_rates(pit_bookings, prior_rate=prior_rate)
 
     @staticmethod
     def propensity_at_rank(rank: int) -> float:

@@ -7,11 +7,13 @@ import json
 import os
 import sys
 from dataclasses import asdict
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from hotel_offer_rank.booking_scorer import BookingScorerService
 from hotel_offer_rank.calibration_head import CalibrationConfig, CalibrationHeadService
+from hotel_offer_rank.core.rate_monotonic import parse_event_timestamp_or_min
 from hotel_offer_rank.core.stay_ledger import StayLedger
 from hotel_offer_rank.district_spread import DistrictSpreadService, SpreadConfig
 from hotel_offer_rank.itinerary_norm import (
@@ -38,6 +40,98 @@ def default_sample_path(filename: str) -> Path:
 
 def load_json_file(path: str | Path) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+#: 仅这些规则类型本身即表示“新签/入驻”（普通 contract_whitelist 是存量协议，
+#: 需配合新签标记、签约时间窗或中文“新签”理由才认定为冷启对象）。
+NEW_AGREEMENT_RULE_TYPES = frozenset(
+    {"new_agreement", "new_contract", "agreement_onboarding", "new_partner"}
+)
+NEW_AGREEMENT_REASON_KEYWORDS = ("新签", "新签约", "新签协议", "新协议", "新合作", "newly signed", "new agreement")
+COLD_START_RULE_PRIORITY = 35
+
+
+def coerce_cold_start_hotel_ids(*values: Any) -> list[str]:
+    """Normalize cold-start hotel id lists coming from request/payload/kwargs."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, str):
+            candidates = [value]
+        elif isinstance(value, (list, tuple, set)):
+            candidates = [str(item) for item in value]
+        else:
+            continue
+        for hotel_id in candidates:
+            hid = str(hotel_id).strip()
+            if hid and hid not in seen:
+                seen.add(hid)
+                ids.append(hid)
+    return ids
+
+
+def derive_new_agreement_hotel_ids(
+    rules: Iterable[TravelPolicyRule] | None,
+    request_ts: str | None = None,
+    window_days: int = 180,
+) -> list[str]:
+    """Derive newly signed agreement hotel ids from policy rules.
+
+    Recognition: hotel-scoped rules carrying an explicit new flag, a dedicated
+    new-agreement rule type, a signing timestamp inside the cold-start window,
+    or Chinese reason text mentioning a newly signed agreement. Generic
+    ``contract_whitelist`` rules for incumbent agreements are excluded unless
+    they carry one of these new-signals.
+    """
+    ids: list[str] = []
+    seen: set[str] = set()
+    for rule in rules or ():
+        if (rule.scope_type or "").lower() != "hotel_id":
+            continue
+        rule_type = (rule.rule_type or "").lower()
+        reason = (rule.reason or "").lower()
+        is_new = (
+            bool(rule.newly_signed)
+            or rule_type in NEW_AGREEMENT_RULE_TYPES
+            or any(keyword.lower() in reason for keyword in NEW_AGREEMENT_REASON_KEYWORDS)
+        )
+        if not is_new and rule.signed_at and request_ts:
+            try:
+                age = parse_event_timestamp_or_min(request_ts) - parse_event_timestamp_or_min(rule.signed_at)
+                if timedelta(0) <= age <= timedelta(days=max(0, int(window_days))):
+                    is_new = True
+            except (TypeError, ValueError):
+                is_new = False
+        if is_new and rule.scope_value and rule.scope_value not in seen:
+            seen.add(rule.scope_value)
+            ids.append(rule.scope_value)
+    return ids
+
+
+def _load_effective_rules(ledger: StayLedger | None) -> list[TravelPolicyRule]:
+    if ledger is None:
+        return []
+    active = ledger.get_active_policy()
+    if active is None:
+        return []
+    _version_row, rule_rows = active
+    return [
+        TravelPolicyRule(
+            rule_id=r.rule_id,
+            rule_type=r.rule_type,
+            scope_type=r.scope_type,
+            scope_value=r.scope_value,
+            action=r.action,
+            priority=r.priority,
+            cap_override=r.cap_override,
+            reason=r.reason,
+            newly_signed=r.newly_signed,
+            signed_at=r.signed_at,
+        )
+        for r in rule_rows
+    ]
 
 
 def bootstrap_ledger(
@@ -67,6 +161,7 @@ def execute_ranking_pipeline(
     inline_rules: list[dict[str, Any]] | None = None,
     tier_weights_override: dict[str, float] | None = None,
     persist_receipt: bool = True,
+    cold_start_hotel_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run full M1 -> M2 -> M3 -> M4 -> M5 -> M6 -> M7 pipeline for a corporate hotel search."""
     req = ItineraryRequest.from_mapping(request_payload)
@@ -87,8 +182,26 @@ def execute_ranking_pipeline(
     m2 = RateFreshnessService(ledger=ledger)
     freshness_batch = m2.filter_and_standardize(itinerary=itinerary, offers=raw_offers)
 
+    # Resolve the effective policy rule set once (inline override or WAL active
+    # version) so new-agreement signals feed both M3 exploration and M6 ruling.
+    if inline_rules is not None:
+        base_rules = [TravelPolicyRule.from_mapping(r) for r in inline_rules]
+    else:
+        base_rules = _load_effective_rules(ledger)
+
+    explicit_cold_ids = coerce_cold_start_hotel_ids(
+        cold_start_hotel_ids,
+        request_payload.get("cold_start_hotel_ids"),
+        request_payload.get("new_agreement_hotel_ids"),
+        derive_new_agreement_hotel_ids(base_rules, request_ts=req.request_ts),
+    )
+
     m3 = BookingScorerService()
-    score_batch = m3.score_single(itinerary=itinerary, freshness_batch=freshness_batch)
+    score_batch = m3.score_single(
+        itinerary=itinerary,
+        freshness_batch=freshness_batch,
+        cold_start_hotel_ids=explicit_cold_ids,
+    )
 
     val_pairs = (
         [(float(s["raw_logit"]), int(s["label"])) for s in validation_samples]
@@ -101,16 +214,34 @@ def execute_ranking_pipeline(
     m5 = DistrictSpreadService(config=SpreadConfig())
     spread_result = m5.spread(calibration_batch=calibration_batch)
 
-    rules_override = (
-        [TravelPolicyRule.from_mapping(r) for r in inline_rules]
-        if inline_rules is not None
-        else None
+    # Cold-start exploration gets the same deterministic small lift mechanism as
+    # preferred vendors inside tier slot selection (without overriding any
+    # governing DENY/CAP/contract verdict).
+    cold_hotel_ids = tuple(
+        sorted({
+            scored.candidate.offer.hotel_id
+            for scored in score_batch.scored_offers
+            if scored.cold_start_exploration
+        })
     )
+    exploration_rules = [
+        TravelPolicyRule(
+            rule_id=f"R-COLD-EXPLORE-{hotel_id}",
+            rule_type="cold_start_exploration",
+            scope_type="hotel_id",
+            scope_value=hotel_id,
+            action="BOOST",
+            priority=COLD_START_RULE_PRIORITY,
+            reason="新签协议零单酒店冷启探索，给予有限曝光探索",
+            newly_signed=True,
+        )
+        for hotel_id in cold_hotel_ids
+    ]
     m6 = PolicyCapperService(ledger=ledger)
     policy_result = m6.enforce_and_allocate(
         itinerary=itinerary,
         spread_result=spread_result,
-        rules_override=rules_override,
+        rules_override=list(base_rules) + exploration_rules,
         tier_weights_override=tier_weights_override,
     )
 
@@ -141,12 +272,18 @@ def execute_ranking_pipeline(
                 "freshness_score": slot.diversified.calibrated.scored.candidate.freshness_score,
                 "rate_z_score": slot.diversified.calibrated.scored.candidate.rate_z_score,
                 "ips_debiased_conv": slot.diversified.calibrated.scored.ips_debiased_conv,
+                "room_type_ips_conv": slot.diversified.calibrated.scored.room_type_ips_conv,
+                "hotel_ips_conv": slot.diversified.calibrated.scored.hotel_ips_conv,
+                "conversion_granularity": slot.diversified.calibrated.scored.conversion_granularity,
+                "cold_start_exploration": slot.diversified.calibrated.scored.cold_start_exploration,
+                "exploration_bonus": slot.diversified.calibrated.scored.exploration_bonus,
                 "rrf_score": slot.diversified.calibrated.scored.rrf_score,
                 "calibrated_prob": slot.diversified.calibrated.calibrated_prob,
                 "mmr_score": slot.diversified.mmr_score,
                 "policy_verdict": slot.decision.verdict,
                 "winning_rule_id": slot.decision.winning_rule_id,
                 "effective_cap_cny": slot.decision.effective_cap_cny,
+                "boost_applied": slot.decision.boost_applied,
                 "backfilled": slot.backfilled,
             }
         )
@@ -168,6 +305,16 @@ def execute_ranking_pipeline(
             "dropped_count": len(freshness_batch.dropped_offers),
             "dropped": [asdict(d) for d in freshness_batch.dropped_offers],
             "rate_distribution": asdict(freshness_batch.rate_distribution),
+            "monotonic_events": [asdict(e) for e in freshness_batch.monotonic_events],
+            "price_backfills": [asdict(b) for b in freshness_batch.price_backfills],
+        },
+        "ranking_signals": {
+            "conversion_granularity": "hotel_room_type",
+            "ips_room_type_rates": dict(score_batch.ips_room_type_rates),
+            "ips_hotel_rates": dict(score_batch.ips_hotel_rates),
+            "cold_start_offer_ids": list(score_batch.cold_start_offer_ids),
+            "cold_start_hotel_ids": list(score_batch.cold_start_hotel_ids),
+            "explicit_cold_start_hotel_ids": explicit_cold_ids,
         },
         "calibration": {
             "temperature_used": calibration_batch.temperature_used,
@@ -249,7 +396,7 @@ def _cmd_update_rates(args: argparse.Namespace) -> dict[str, Any]:
         src_path = Path(args.input) if args.input else default_sample_path("rate_policy_updates.json")
         payload = load_json_file(src_path)
         updates = payload.get("rate_updates", payload if isinstance(payload, list) else [])
-        new_rev = ledger.upsert_rate_snapshots(updates, bump_revision=True)
+        ingestion = ledger.ingest_rate_snapshots(updates, bump_revision=True)
         baseline = load_json_file(default_sample_path("baseline_hotel_offers.json"))
         ranked = execute_ranking_pipeline(
             ledger=ledger,
@@ -259,7 +406,12 @@ def _cmd_update_rates(args: argparse.Namespace) -> dict[str, Any]:
         )
         return {
             "updated_offers": len(updates),
-            "new_rate_revision": new_rev,
+            "new_rate_revision": ingestion.rate_revision,
+            "monotonic_ingestion": {
+                "state_applied": len(ingestion.state_applied),
+                "late_state_suppressed": [asdict(e) for e in ingestion.late_state_suppressed],
+                "price_backfills": [asdict(b) for b in ingestion.price_backfills],
+            },
             "reconciliation": ranked["reconciliation"],
             "ranked_slate": ranked["ranked_slate"],
         }
@@ -313,14 +465,36 @@ def _cmd_rank(args: argparse.Namespace) -> dict[str, Any]:
             policy_path=default_policy_path(),
             baseline_path=default_sample_path("baseline_hotel_offers.json"),
         )
-        return execute_ranking_pipeline(
+        ingestion_report = None
+        rate_updates = payload.get("rate_updates")
+        if isinstance(rate_updates, list) and rate_updates:
+            report = ledger.ingest_rate_snapshots(
+                rate_updates,
+                bump_revision=True,
+                request_ts=payload.get("request", {}).get("request_ts") if isinstance(payload.get("request"), dict) else None,
+            )
+            ingestion_report = {
+                "rate_revision": report.rate_revision,
+                "state_applied": [asdict(e) for e in report.state_applied],
+                "late_state_suppressed": [asdict(e) for e in report.late_state_suppressed],
+                "price_backfills": [asdict(b) for b in report.price_backfills],
+            }
+        result = execute_ranking_pipeline(
             ledger=ledger,
             request_payload=payload["request"],
             inline_offers=payload.get("offers"),
             inline_bookings=payload.get("booking_history"),
             validation_samples=payload.get("calibration_validation"),
+            inline_rules=payload.get("rules"),
             persist_receipt=True,
+            cold_start_hotel_ids=coerce_cold_start_hotel_ids(
+                payload.get("cold_start_hotel_ids"),
+                payload.get("new_agreement_hotel_ids"),
+            ),
         )
+        if ingestion_report is not None:
+            result["rate_ingestion"] = ingestion_report
+        return result
     finally:
         ledger.close()
 

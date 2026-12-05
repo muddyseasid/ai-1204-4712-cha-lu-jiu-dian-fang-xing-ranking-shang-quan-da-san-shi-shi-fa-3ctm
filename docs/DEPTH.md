@@ -30,15 +30,21 @@
 | TRAP-44 | 温度缩放降低 ECE 与 OOD 显式拒推 | 通过黄金分割优化正标量温度 `T` 最小化验证集 NLL 以降低校准误差 ECE；对未知房型、极端房价偏差与越界 logit 触发显式 `ood_rejected=True` 拒推 | `src/hotel_offer_rank/calibration_head/temp_calibrator.py` | `tests/test_calibration_head.py::TestCalibrationHead::test_temperature_scaling_reduces_ece_on_overconfident_logits` |
 | TRAP-50 | IPS 位置去偏与异构分数 RRF 融合 | 使用截断位置倾向 `p(pos)` 进行自归一化 IPS 转化估计消除首屏曝光偏置；多因子异构通道采用秩倒数融合（RRF），单路乘性缩放不改变融合分数与排序 | `src/hotel_offer_rank/booking_scorer/rank_fusion.py` | `tests/test_booking_scorer.py::TestBookingScorer::test_rrf_fusion_invariant_to_single_channel_rescaling` |
 | TRAP-53 | 单条与批量搜索严格批不变性 | `score_single` 与 `score_batch` 完全隔离请求上下文，无跨请求共享统计或批归一化泄漏，拼批规模与顺序变化不改变任意请求的得分与排序 | `src/hotel_offer_rank/booking_scorer/rank_fusion.py` | `tests/test_booking_scorer.py::TestBookingScorer::test_batch_scoring_exact_invariance_vs_single_query` |
+| TRAP-57 | 乱序晚到房态按观测事件时间守单调，补录价格不整包丢弃 | 入库追加不可变审计行；每 `offer_id` 的有效房态按 `(observed_at 事件时间, snapshot_id)` 取最新，晚到旧包标记 `late_state_suppressed` 不得回退库存（旧包不能复活最新满房）；显式 `price_backfill/backfill_price` 等补录价格写入 `rate_price_backfills` 并叠加到有效快照价，M2 批内重复包走同一裁决 | `src/hotel_offer_rank/core/rate_monotonic.py`, `src/hotel_offer_rank/core/stay_ledger.py`, `src/hotel_offer_rank/rate_freshness/monotonic.py` | `tests/test_late_rate_room_coldstart.py::TestEventTimeMonotonicRateIngestion` |
+| TRAP-58 | IPS 去偏转化细化至酒店+房型并分层收缩 | SNIPS 按 `(hotel_id, room_type)` 聚合，房型单元格以房型先验强度向酒店级 IPS 收缩、酒店级再向查询先验收缩；无房型观测回退酒店级、再回退查询先验，避免同酒店高转化房型掩盖低转化房型 | `src/hotel_offer_rank/booking_scorer/rank_fusion.py` | `tests/test_late_rate_room_coldstart.py::TestRoomTypeGranularIPS` |
+| TRAP-59 | 新签零单协议酒店冷启探索且不误伤长尾 | 仅当携带新签信号（offer 标记/签约时间窗/策略新签规则）且全量 PIT 订单中该酒店零单时，施加有界确定性 UCB 探索加成、独立 RRF 探索通道（权重 0.18 并等比让渡四路权重）与 M6 有限 BOOST；无协议信号的普通零单酒店不触发 | `src/hotel_offer_rank/booking_scorer/rank_fusion.py`, `src/hotel_offer_rank/cli.py` | `tests/test_late_rate_room_coldstart.py::TestNewAgreementColdStartExploration` |
 
 ## 持久化与跨模块版本传播
 
-`src/hotel_offer_rank/core/stay_ledger.py` 使用 SQLite WAL 模式持久化 5 张核心表：
+`src/hotel_offer_rank/core/stay_ledger.py` 使用 SQLite WAL 模式持久化 6 张核心表：
 
 1. `policy_versions`：企业差旅策略版本、城市等级与职级差标上限、价位档权重
-2. `policy_rules`：附带显式优先级的禁订、协议价、差标与提示规则
-3. `rate_inventory`：带 `revision` 版本号的实时房态库存与报价时间戳快照
-4. `booking_history`：用于 Point-in-Time 特征回溯与 IPS 曝光位置去偏的历史订房日志
-5. `reconciliation_receipts`：包含策略版本、房态修订号、配额守恒标记与 SHA-256 摘要的对账回执
+2. `policy_rules`：附带显式优先级的禁订、协议价、差标与提示规则（含 `newly_signed/signed_at` 新签冷启信号列）
+3. `rate_inventory`：带 `revision` 版本号的实时房态库存与报价时间戳快照（追加审计行；含协议标记与补录标记列）
+4. `rate_price_backfills`：乱序晚到报价中携带的补录价格台账，保证价格补充不随旧房态裁决被丢弃
+5. `booking_history`：用于 Point-in-Time 特征回溯与 IPS 曝光位置去偏的历史订房日志
+6. `reconciliation_receipts`：包含策略版本、房态修订号、配额守恒标记与 SHA-256 摘要的对账回执
+
+有效房态读取（`list_latest_rate_snapshots` / `resolve_monotonic_rate_state`）不再按最后写入 `MAX(snapshot_id)` 取胜，而是按观测事件时间 `observed_at` 单调裁决；旧库缺列时 `_migrate_schema_columns` 自动 `ALTER TABLE` 补齐。
 
 当调用 `update-rates` 或 `POST /api/rates/update` 更新房态库存，或调用 `update-policy` / `POST /api/policy/update` 发布新策略版本时，变更经 SQLite WAL 持久化并按 `rate_freshness -> booking_scorer -> policy_capper -> stay_reconciler` 链路自动生效，对账回执会显式记录版本跃迁与上下榜房型差异。

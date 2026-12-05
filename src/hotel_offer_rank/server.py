@@ -87,11 +87,18 @@ def dispatch_request(
         updates = payload.get("rate_updates")
         if not isinstance(updates, list) or not updates:
             return 400, {"error": "rate_updates_must_be_non_empty_list"}
-        new_rev = ledger.upsert_rate_snapshots(updates, bump_revision=True)
+        request_ts = None
+        report = ledger.ingest_rate_snapshots(updates, bump_revision=True, request_ts=request_ts)
         return 200, {
             "status": "updated",
             "updated_count": len(updates),
-            "rate_revision": new_rev,
+            "rate_revision": report.rate_revision,
+            "monotonic": {
+                "state_applied": [asdict(e) for e in report.state_applied],
+                "late_state_suppressed": [asdict(e) for e in report.late_state_suppressed],
+                "price_backfills": [asdict(b) for b in report.price_backfills],
+                "resolved_offer_count": report.resolved_offer_count,
+            },
         }
 
     if verb == "POST" and path == "/api/rank":
@@ -105,6 +112,8 @@ def dispatch_request(
                     validation_samples=item.get("calibration_validation"),
                     inline_rules=item.get("rules"),
                     persist_receipt=bool(payload.get("persist_receipt", True)),
+                    cold_start_hotel_ids=item.get("cold_start_hotel_ids")
+                    or item.get("new_agreement_hotel_ids"),
                 )
                 for item in payload["requests"]
             ]
@@ -121,6 +130,10 @@ def dispatch_request(
             validation_samples=payload.get("calibration_validation"),
             inline_rules=payload.get("rules"),
             persist_receipt=bool(payload.get("persist_receipt", True)),
+            cold_start_hotel_ids=payload.get("cold_start_hotel_ids")
+            or payload.get("new_agreement_hotel_ids")
+            or req_obj.get("cold_start_hotel_ids")
+            or req_obj.get("new_agreement_hotel_ids"),
         )
         return 200, result
 
